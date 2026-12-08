@@ -95,8 +95,8 @@ const ZONES={
   mall:  {url:'mapMALL.glb',spawn:{x:-82,z:39.5,rayTop:60},bounds:{minX:-100,maxX:-30,minZ:-12,maxZ:50}} // bounds/spawn: from the mall mesh (x -99..-46, z -9..48); tweak freely
   // a url ending in .fbx also works (FBXLoader, scaled 0.01 because FBX is cm); add  scale:  to override
 };
-const ZONE_TRIGGER={toMallX:-45.5,toForestX:-43.5}; // hysteresis: forest->mall when x < toMallX, mall->forest when x > toForestX
-const MALL_MIRROR={scale:3,facingOffset:Math.PI,tex:[1024,768]}; // rotate the mall mirror 180 degrees so its reflective face points into the room
+const ZONE_TRIGGER={toMallX:-45.5,toForestX:-46.5}; // forest->mall when x < -45.5; mall->forest as soon as x > -46.5
+const MALL_MIRROR={scale:3,facingOffset:Math.PI/2,tex:[1024,768]}; // rotate the mall mirror 90 degrees
 let currentZone='forest',zoneSwitching=false,zoneRetryAt=0;
 const zoneRoots={},zoneLoads={}; // caches: loaded map roots / in-flight loads
 function loadZoneRoot(id){
@@ -323,7 +323,9 @@ function applyZone(id){ // synchronous: map + collider + mirror change in one go
   const from=currentZone;currentZone=id;
   swapRoot(id,from);
   if(id==='mall')ensureMallMirror(zoneRoots.mall);
-  showZoneMirror(id);if(typeof refreshGM==='function')refreshGM();if(typeof drawMenu==='function'&&menuOpen)drawMenu();
+  showZoneMirror(id);
+  if(!roomCode)switchPublicZoneLobby();
+  if(id==='mall'){game.mode='free';game.ls=false;game.tagged.clear();game.eliminated.clear();game.phase='wait';game.winner=null;game.msg='';game.hsEnd=0;game.overAt=0;sendGame({ev:'mode'});}
 }
 const zoneFor=x=>currentZone==='forest'?(x<ZONE_TRIGGER.toMallX?'mall':'forest'):(x>ZONE_TRIGGER.toForestX?'forest':'mall');
 async function switchZone(id,teleport){
@@ -332,7 +334,7 @@ async function switchZone(id,teleport){
   zoneSwitching=true;
   try{
     await loadZoneRoot(id); // instant once cached
-    if(teleport||zoneFor(P.pos.x)===id){const changed=currentZone!==id;applyZone(id);if(changed)switchRoom(roomCode);if(teleport)placeInZone()} // re-check: the player may have turned back while it loaded
+    if(teleport||zoneFor(P.pos.x)===id){applyZone(id);if(teleport)placeInZone()} // re-check: the player may have turned back while it loaded
   }catch(e){console.warn('zone switch failed:',id,e);zoneRetryAt=performance.now()+5000}
   finally{zoneSwitching=false}
 }
@@ -371,7 +373,7 @@ function ensureMallMirror(root){ // built on first entry, anchored to the Mirror
   const em=root.getObjectByName('Mirror_mall');
   if(em){root.updateMatrixWorld(true);em.matrixWorld.decompose(p,q,sc)}
   else{p.set(-86.13,1.01,35.37);q.set(0,-0.38,0,0.92).normalize()} // fallback = values from the glb
-  const fx=V(1,0,0).applyQuaternion(q),ry=Math.atan2(fx.x,fx.z)+MALL_MIRROR.facingOffset; // face the room, opposite the current orientation
+  const fx=V(1,0,0).applyQuaternion(q),ry=Math.atan2(fx.x,fx.z)+MALL_MIRROR.facingOffset; // faces along the empty's local +X
   const mir=new Reflector(new THREE.PlaneGeometry(W,H),{clipBias:0.003,textureWidth:MALL_MIRROR.tex[0],textureHeight:MALL_MIRROR.tex[1],color:0xdddddd});
   mir.position.set(p.x,p.y+H/2,p.z);mir.rotation.y=ry; // empty = bottom-centre of the mirror
   const fr=new THREE.Mesh(new THREE.BoxGeometry(3.3*S,2.9*S,0.12*S),new THREE.MeshStandardMaterial({color:0x5a3a1e,roughness:0.8}));
@@ -874,7 +876,7 @@ function onData(id0,d){
     else{ // public lobby full: move on to the next public lobby (it gets its own code)
       pubSlot=pubSlot%PUB_SLOTS+1;pubCode='';HOST_ID=roomId('');alias.clear();
       voiceCalls.forEach(v=>{try{v.call.close()}catch(e){}});voiceCalls.clear();
-      Object.assign(game,{ls:false,mode:currentZone==='mall'?'tag':'free',phase:'wait',winner:null,msg:'',hsEnd:0,overAt:0,modeLock:0});game.tagged.clear();game.eliminated.clear();refreshGM();
+      Object.assign(game,{ls:false,mode:'free',phase:'wait',winner:null,msg:'',hsEnd:0,overAt:0,modeLock:0});game.tagged.clear();game.eliminated.clear();refreshGM();
       paintCode();setStat('Lobby full, finding another public lobby...');retryJoin(300)}}
   else if(d.t==='s'){
     if(!finiteArr(d.p,3)||!finiteArr(d.h,6))return; // ignore malformed packets instead of crashing the render loop
@@ -988,17 +990,26 @@ function netTick(dt){
 }
 // ---------- names and codes tab: enter a private code to play in your own lobby ----------
 const cleanCode=c=>String(c||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,16);
-const roomId=(c,zone=currentZone)=>c?BASE_ID+'-'+zone+'-room-'+c:(zone==='forest'?(pubSlot>1?BASE_ID+'-pub-'+pubSlot:BASE_ID):BASE_ID+'-'+zone+(pubSlot>1?'-pub-'+pubSlot:''));
-function lobbyLabel(){const place=currentZone==='mall'?'Mall':'Forest';return roomCode?place+' private room '+roomCode:place+' lobby '+(pubCode||'...')}
+const roomId=c=>c?BASE_ID+'-room-'+c:BASE_ID+'-'+currentZone+(pubSlot>1?'-pub-'+pubSlot:'');
+function lobbyLabel(){return roomCode?'Private room '+roomCode:'Lobby '+currentZone+' '+(pubCode||'...')}
 const paintCode=()=>{const e=document.getElementById('codestat');if(e)e.textContent='Now in: '+lobbyLabel();const i=document.getElementById('codein');if(i&&document.activeElement!==i)i.value=roomCode};
+function switchPublicZoneLobby(){
+  if(roomCode||amBanned())return; // private rooms keep their code and connection across maps
+  clearTimeout(joinTimer);resetNet();alias.clear();
+  voiceCalls.forEach(v=>{try{v.call.close()}catch(e){}});voiceCalls.clear();
+  pubCode='';HOST_ID=roomId('');
+  Object.assign(game,{ls:false,mode:'free',phase:'wait',winner:null,msg:'',hsEnd:0,overAt:0,modeLock:0});
+  game.tagged.clear();game.eliminated.clear();refreshGM();
+  paintCode();setStat('Connecting to '+lobbyLabel()+'...');joinLobby();
+}
 function switchRoom(code){
   if(amBanned()){setStat('This account is banned from multiplayer');paintCode();return} // banned: no join codes
   code=cleanCode(code);
-  if(code===roomCode&&net&&HOST_ID===roomId(code))return;
+  if(code===roomCode&&net)return;
   roomCode=code;pubSlot=1;pubCode='';try{localStorage.setItem('monkeRoom',code)}catch(e){}
   clearTimeout(joinTimer);resetNet();alias.clear();
   voiceCalls.forEach(v=>{try{v.call.close()}catch(e){}});voiceCalls.clear();
-  HOST_ID=roomId(code,currentZone);
+  HOST_ID=roomId(code);
   Object.assign(game,{ls:false,mode:'free',phase:'wait',winner:null,msg:'',hsEnd:0,overAt:0,modeLock:0});game.tagged.clear();game.eliminated.clear();refreshGM();
   paintCode();setStat('Connecting to '+lobbyLabel()+'...');joinLobby();
 }
@@ -1377,12 +1388,12 @@ const INFECT_MIN=4; // more than 3 players = infection tag, 3 or fewer = classic
 const infectionMode=()=>game.ls; // the host re-checks the player count every tick (see hostTick), so this switches live
 const myId=()=>net&&net.peer?net.peer.id:null,isHost=()=>!!(net&&net.host)||amBanned(); // banned accounts are offline (net=null) but still own their solo session, so game mode keeps working
 const allIds=()=>{const a=[];if(myId())a.push(myId());remotes.forEach((r,id)=>a.push(id));return a};
-function gameState(extra){if(currentZone==='mall')game.mode='tag';return Object.assign({t:'g',ls:game.ls,mode:game.mode,phase:game.phase,tagged:[...game.tagged],eliminated:[...game.eliminated],winner:game.winner,msg:game.msg,hs:Math.max(0,game.hsEnd-performance.now()),ml:Math.max(0,game.modeLock-performance.now())},extra||{})}
+function gameState(extra){return Object.assign({t:'g',ls:game.ls,mode:game.mode,phase:game.phase,tagged:[...game.tagged],eliminated:[...game.eliminated],winner:game.winner,msg:game.msg,hs:Math.max(0,game.hsEnd-performance.now()),ml:Math.max(0,game.modeLock-performance.now())},extra||{})}
 function sendGame(extra){netSend(gameState(extra));if(extra&&extra.ev)gameEvent(extra.ev,extra.v);refreshGM()}
 function applyGame(d){
   if(net&&net.host)return;
   const ids=a=>new Set((Array.isArray(a)?a:[]).filter(x=>typeof x==='string'));
-  game.ls=!!d.ls;game.mode=currentZone==='mall'?'tag':(d.mode==='tag'?'tag':'free');game.phase=['wait','play','over'].includes(d.phase)?d.phase:'wait';
+  game.ls=currentZone==='mall'?false:!!d.ls;game.mode=currentZone==='mall'?'free':(d.mode==='tag'?'tag':'free');game.phase=['wait','play','over'].includes(d.phase)?d.phase:'wait';
   game.tagged=ids(d.tagged);game.eliminated=ids(d.eliminated);game.winner=typeof d.winner==='string'?d.winner:null;game.msg=typeof d.msg==='string'?d.msg.slice(0,80):'';
   if(Number.isFinite(d.hs))game.hsEnd=performance.now()+d.hs;
   if(Number.isFinite(d.ml))game.modeLock=performance.now()+Math.max(0,Math.min(d.ml,MODE_COOLDOWN));
@@ -1394,13 +1405,15 @@ function gameEvent(ev,v){
   else if(ev==='start')sfxStart();else if(ev==='over')sfxOver();else if(ev==='mode')sfxClick();
 }
 function startRound(){
+  if(currentZone==='mall'){game.mode='free';game.ls=false;game.phase='wait';game.tagged.clear();game.eliminated.clear();game.winner=null;game.msg='';sendGame({ev:'mode'});return}
   const ids=allIds();
   if(ids.length<2){game.phase='wait';game.tagged.clear();game.msg='';sendGame();return}
   game.ls=ids.length>=INFECT_MIN;game.tagged=new Set([ids[Math.floor(Math.random()*ids.length)]]);game.eliminated.clear();game.winner=null;game.phase='play';game.hsEnd=performance.now()+HEAD_START;
   sendGame({ev:'start'});
 }
 function hostSetMode(m){
-  if(currentZone==='mall'||!isHost()||m===game.mode)return;
+  if(currentZone==='mall'){game.mode='free';game.ls=false;game.phase='wait';game.tagged.clear();game.eliminated.clear();refreshGM();return}
+  if(!isHost()||m===game.mode)return;
   if(modeLeft()>0){sfxClick();refreshGM();return} // cooldown still running
   game.modeLock=performance.now()+MODE_COOLDOWN;
   game.mode=m;game.tagged.clear();game.eliminated.clear();game.winner=null;game.phase='wait';game.msg='';
@@ -1499,7 +1512,7 @@ function warnTick(dt){if(warnT>0)warnT-=dt;warnPlane.visible=renderer.xr.isPrese
 function gameTick(dt){if(net&&net.host)hostTick(dt);applyLooks();hudTick();warnTick(dt)}
 // host-only mode picker (desktop panel)
 const gmSel=$('gm');
-function refreshGM(){gmSel.value=game.mode;const mall=currentZone==='mall';gmSel.parentElement.style.display=mall?'none':'';$('gmnote').style.display=mall?'none':'';gmSel.disabled=mall||!isHost()||modeLeft()>0;$('gmnote').textContent=isHost()?(modeLeft()>0?'Mode can be changed again in '+fmtT(modeLeft())+'.':'Host controls: Casual or Tag. Tag uses classic tag with 1-3 players and infection tag with 4 or more.'):'Only the host can change the game mode.'}
+function refreshGM(){gmSel.value=game.mode;gmSel.disabled=currentZone==='mall'||!isHost()||modeLeft()>0;$('gmnote').textContent=currentZone==='mall'?'Mall is Casual-only. Tag and Infection are unavailable here.':(isHost()?(modeLeft()>0?'Mode can be changed again in '+fmtT(modeLeft())+'.':'Host controls: Casual or Tag. Tag uses classic tag with 1-3 players and infection tag with 4 or more.'):'Only the host can change the game mode.')}
 gmSel.addEventListener('change',()=>{if(isHost())hostSetMode(gmSel.value);else refreshGM()});
 setInterval(refreshGM,700);refreshGM();
 
@@ -1886,7 +1899,7 @@ const MOCAP_BTNS=[{id:'mc_rec',x:40,y:84,w:432,h:56},{id:'mc_exp',x:40,y:148,w:4
 const NAMES_BASE=[{id:'nm_name',x:40,y:84,w:432,h:56},{id:'nm_code',x:40,y:148,w:432,h:56},{id:'nm_pub',x:40,y:212,w:432,h:56}],NAMES_BACK={id:'back',x:40,y:488,w:432,h:44};
 const NAMES_IN=NAMES_BASE.concat([{id:'nm_email',x:40,y:342,w:432,h:40},{id:'nm_pass',x:40,y:388,w:432,h:40},{id:'nm_in',x:40,y:434,w:212,h:40},{id:'nm_up',x:260,y:434,w:212,h:40},{id:'nm_dc',x:40,y:480,w:432,h:40},{...NAMES_BACK,y:528}]),NAMES_OUT=NAMES_BASE.concat([{id:'nm_out',x:40,y:342,w:432,h:40},NAMES_BACK]);
 const namesBtns=()=>myUid?NAMES_OUT:NAMES_IN;
-let menuPage='main';const menuBtns=()=>menuPage==='cos'?(hasRole('owner',myRoles,myRole)?COS_BTNS_OWN:cosBtnsFor()):menuPage==='mocap'?MOCAP_BTNS:menuPage==='names'?namesBtns():(currentZone==='mall'?MAIN_BTNS.filter(b=>b.id!=='mode'):MAIN_BTNS);
+let menuPage='main';const menuBtns=()=>menuPage==='cos'?(hasRole('owner',myRoles,myRole)?COS_BTNS_OWN:cosBtnsFor()):menuPage==='mocap'?MOCAP_BTNS:menuPage==='names'?namesBtns():MAIN_BTNS;
 let menuHover=-1,menuDrawKey='',menuOpen=false,mPrevReq=false,mArm=false;const mPrevTrig=[false,false];
 function rr(x,y,w,h,r){menuCx.beginPath();menuCx.moveTo(x+r,y);menuCx.arcTo(x+w,y,x+w,y+h,r);menuCx.arcTo(x+w,y+h,x,y+h,r);menuCx.arcTo(x,y+h,x,y,r);menuCx.arcTo(x,y,x+w,y,r);menuCx.closePath()}
 // little pictures of each hat for the cosmetics page (drawn once per hat+color by a tiny separate renderer)
@@ -1989,7 +2002,7 @@ function drawMenu(){
     x.fillText('Export saves your gorilla + the take as a .glb',MW/2,558,MW-20);
     menuTex.needsUpdate=true;return;
   }
-  menuBtns().forEach((b,i)=>{
+  MAIN_BTNS.forEach((b,i)=>{
     let col='#555',txt='Close menu',fg='#fff';
     if(b.id==='mic'){col=micOn?'#3ecf6a':'#d9534f';fg=micOn?'#000':'#fff';txt='Mic: '+(micOn?(micOK===false?'ON (no mic)':'ON'):'OFF')}
     else if(b.id==='hear'){col=hearOn?'#3ecf6a':'#d9534f';fg=hearOn?'#000':'#fff';txt='Hear others: '+(hearOn?'ON':'OFF')}
@@ -2524,8 +2537,7 @@ const back=pg=>btn(pg,()=>show('main'),()=>['< Back','#555']);
 btn(main,()=>setMic(!micOn),()=>onoff(micOn,'Mic',micOn&&micOK===false?' (no mic)':''));
 btn(main,()=>setHear(!hearOn),()=>onoff(hearOn,'Hear others'));
 btn(main,()=>{setSfx(!sfxOn);if(sfxOn)sfxClick()},()=>onoff(sfxOn,'Sounds'));
-const modeBtn=btn(main,()=>{if(currentZone!=='mall'&&isHost())hostSetMode(game.mode==='tag'?'free':'tag')},()=>['Game mode: '+(game.mode==='tag'?'TAG':'CASUAL')+(isHost()?(modeLeft()?'  ('+fmtT(modeLeft())+')':''):' (host only)'),isHost()&&!modeLeft()?'#b45309':'#444']);
-upds.push(()=>{modeBtn.style.display=currentZone==='mall'?'none':''});
+btn(main,()=>{if(isHost())hostSetMode(game.mode==='tag'?'free':'tag')},()=>['Game mode: '+(game.mode==='tag'?'TAG':'CASUAL')+(isHost()?(modeLeft()?'  ('+fmtT(modeLeft())+')':''):' (host only)'),isHost()&&!modeLeft()?'#b45309':'#444']);
 btn(main,()=>{camBring();resume()},()=>['Bring camera to me','#8b5cf6']);
 btn(main,()=>show('cos'),()=>['Cosmetics  >','#db2777']);
 btn(main,()=>show('names'),()=>['Names and codes  >','#7c3aed']);
