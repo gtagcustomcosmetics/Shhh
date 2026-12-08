@@ -354,31 +354,29 @@ function groundBelow(x,z,referenceY){
 let selfMirror=null;
 const zoneMirrors={}; // id -> {mir,frame}; only the active zone's pair is in the scene
 {
-  const mx=-1.743,mz=-24.466,ry=-0.1745; // ry turns the mirror to face the middle of the stump; frame back sits ~3 cm off the wall at its closest point
+  const mx=-1.743,mz=-24.466,ry=-0.1745; // mirror faces the middle of the stump
   const base=hgt(mx,mz,3); // stump floor (start the ray inside the stump so the roof/rim doesn't count as ground)
-  const mir=new Reflector(new THREE.PlaneGeometry(3,2.2),{clipBias:0.003,textureWidth:1024,textureHeight:768,color:0xdddddd});
-  mir.position.set(mx,base+1.4,mz);mir.rotation.y=ry;
-  const fr=new THREE.Mesh(new THREE.BoxGeometry(3.3,2.9,0.12),new THREE.MeshStandardMaterial({color:0x5a3a1e,roughness:0.8}));
-  fr.position.set(mx-Math.sin(ry)*0.07,base+1.15,mz-Math.cos(ry)*0.07);fr.rotation.y=ry;
-  zoneMirrors.forest={mir,frame:fr};
+  // One seamless mirror surface: enlarged to cover the old frame area and moved slightly forward from the wall.
+  const mir=new Reflector(new THREE.PlaneGeometry(3.3,2.9),{clipBias:0.003,textureWidth:1024,textureHeight:768,color:0xdddddd});
+  mir.position.set(mx+Math.sin(ry)*0.15,base+1.15,mz+Math.cos(ry)*0.15);mir.rotation.y=ry;
+  zoneMirrors.forest={mir,frame:null};
 }
 function showZoneMirror(id){
-  for(const k in zoneMirrors)if(k!==id){scene.remove(zoneMirrors[k].mir);scene.remove(zoneMirrors[k].frame)}
+  for(const k in zoneMirrors){if(k!==id){scene.remove(zoneMirrors[k].mir);if(zoneMirrors[k].frame)scene.remove(zoneMirrors[k].frame)}}
   selfMirror=null;const m=zoneMirrors[id];
-  if(m){scene.add(m.mir);scene.add(m.frame);selfMirror=m.mir}
+  if(m){scene.add(m.mir);if(m.frame)scene.add(m.frame);selfMirror=m.mir}
 }
 function ensureMallMirror(root){ // built on first entry, anchored to the Mirror_mall empty
   if(zoneMirrors.mall)return;
-  const S=MALL_MIRROR.scale,W=3*S,H=2.2*S,p=V(),q=new THREE.Quaternion(),sc=V();
+  const S=MALL_MIRROR.scale,W=3.3*S,H=2.9*S,p=V(),q=new THREE.Quaternion(),sc=V();
   const em=root.getObjectByName('Mirror_mall');
   if(em){root.updateMatrixWorld(true);em.matrixWorld.decompose(p,q,sc)}
   else{p.set(-86.13,1.01,35.37);q.set(0,-0.38,0,0.92).normalize()} // fallback = values from the glb
   const fx=V(1,0,0).applyQuaternion(q),ry=Math.atan2(fx.x,fx.z)+MALL_MIRROR.facingOffset; // faces along the empty's local +X
   const mir=new Reflector(new THREE.PlaneGeometry(W,H),{clipBias:0.003,textureWidth:MALL_MIRROR.tex[0],textureHeight:MALL_MIRROR.tex[1],color:0xdddddd});
-  mir.position.set(p.x,p.y+H/2,p.z);mir.rotation.y=ry; // empty = bottom-centre of the mirror
-  const fr=new THREE.Mesh(new THREE.BoxGeometry(3.3*S,2.9*S,0.12*S),new THREE.MeshStandardMaterial({color:0x5a3a1e,roughness:0.8}));
-  fr.position.set(p.x-Math.sin(ry)*0.07*S,p.y+H/2-0.25*S,p.z-Math.cos(ry)*0.07*S);fr.rotation.y=ry;
-  patchMirror(mir);zoneMirrors.mall={mir,frame:fr};
+  // Move the mirror slightly toward the room and use the whole old frame footprint as reflective surface.
+  mir.position.set(p.x+Math.sin(ry)*0.15*S,p.y+H/2-0.25*S,p.z+Math.cos(ry)*0.15*S);mir.rotation.y=ry;
+  patchMirror(mir);zoneMirrors.mall={mir,frame:null};
 }
 showZoneMirror('forest');
 // ---------- gorilla rig (arm bones aimed at a target direction) ----------
