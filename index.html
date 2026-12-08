@@ -89,14 +89,34 @@ renderer.xr.enabled=true;{const vrb=VRButton.createButton(renderer);vrb.id='VRBu
 addEventListener('resize',()=>{renderer.setSize(innerWidth,innerHeight);cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix()});
 
 // ---------- load assets ----------
-let mapGltf,playerGltf;
+// ---------- zones: exactly one map is active at a time ----------
+const ZONES={
+  forest:{url:'Empty_Rolling_Plain_1.glb',spawn:{x:0,z:0,rayTop:60},bounds:{minX:-68,maxX:68,minZ:-68,maxZ:68}}, // rename the forest file HERE only
+  mall:  {url:'mapMALL.glb',spawn:{x:-82,z:39.5,rayTop:60},bounds:{minX:-100,maxX:-30,minZ:-12,maxZ:50}} // bounds/spawn: from the mall mesh (x -99..-46, z -9..48); tweak freely
+  // a url ending in .fbx also works (FBXLoader, scaled 0.01 because FBX is cm); add  scale:  to override
+};
+const ZONE_TRIGGER={toMallX:-45.5,toForestX:-43.5}; // hysteresis: forest->mall when x < toMallX, mall->forest when x > toForestX
+const MALL_MIRROR={scale:3,facingOffset:0,tex:[1024,768]}; // facingOffset: use Math.PI if the mall mirror faces the wall
+let currentZone='forest',zoneSwitching=false,zoneRetryAt=0;
+const zoneRoots={},zoneLoads={}; // caches: loaded map roots / in-flight loads
+function loadZoneRoot(id){
+  if(zoneRoots[id])return Promise.resolve(zoneRoots[id]);
+  if(zoneLoads[id])return zoneLoads[id];
+  const z=ZONES[id],fbx=/\.fbx(\?|#|$)/i.test(z.url);
+  return zoneLoads[id]=(fbx?new FBXLoader():new GLTFLoader()).loadAsync(z.url).then(o=>{
+    const root=fbx?o:o.scene;root.scale.setScalar(z.scale!==undefined?z.scale:(fbx?0.01:1));root.updateMatrixWorld(true);
+    zoneRoots[id]=root;return root;
+  }).catch(e=>{delete zoneLoads[id];throw e});
+}
+let playerGltf;
 try{
   const L=new GLTFLoader();
-  [mapGltf,playerGltf]=await Promise.all([L.loadAsync('Empty_Rolling_Plain.glb'),L.loadAsync('Playermodel.glb')]);
+  playerGltf=(await Promise.all([loadZoneRoot('forest'),L.loadAsync('Playermodel.glb')]))[1];
 }catch(e){
-  $('msg').innerHTML='Could not load the .glb files.<br>Keep <b>Empty_Rolling_Plain.glb</b> and <b>Playermodel.glb</b> next to index.html, and open it through a web server (or GitHub Pages), not file://.';
+  $('msg').innerHTML='Could not load the .glb files.<br>Keep <b>'+ZONES.forest.url+'</b> and <b>Playermodel.glb</b> next to index.html, and open it through a web server (or GitHub Pages), not file://.';
   throw e;
 }
+loadZoneRoot('mall').catch(e=>console.warn('mall preload failed',e)); // background preload, not awaited
 
 // stick1.fbx (optional: if it is missing the game falls back to a simple built-in stick)
 let stickFbx=null; // stick1.fbx is the mod / owner stick; if it fails to load, no stick is shown (there is no built-in one)
@@ -222,7 +242,8 @@ const MapCol=(()=>{
     }
     return false;
   }
-  return {setTriangles,addTriangles,pushOut,near,blocked,count:()=>N};
+  return {setTriangles,addTriangles,pushOut,near,blocked,count:()=>N,
+    save:()=>({T,N,grid,stamp,stampN}),load:s=>{T=s.T;N=s.N;grid=s.grid;stamp=s.stamp;stampN=s.stampN}};
 })();
 const MAX_SUBSTEPS=40;
 // move `pos` by (dx,dy,dz), never more than a third of the body radius between collision checks so nothing can tunnel
@@ -249,14 +270,7 @@ const _contacts=[],_hpos={x:0,y:0,z:0};
 // ---------- map mesh collision / ground detection ----------
 // Use the actual triangles from the currently loaded map for ground checks.
 // This avoids relying on a heightfield sampled from the old map model.
-scene.add(mapGltf.scene);
-mapGltf.scene.updateMatrixWorld(true);
-const mapCollisionMeshes=[];
-mapGltf.scene.traverse(o=>{
-  if(o.isMesh && o.geometry && o.geometry.attributes && o.geometry.attributes.position){
-    mapCollisionMeshes.push(o);
-  }
-});
+const mapCollisionMeshes=[]; // cleared (length=0) and refilled on every zone change
 const groundRaycaster=new THREE.Raycaster();
 const groundRayOrigin=V();
 const groundRayDirection=V(0,-1,0);
@@ -270,8 +284,15 @@ function hgt(x,z,topY=10000){
   const hits=groundRaycaster.intersectObjects(mapCollisionMeshes,true);
   return hits.length ? hits[0].point.y : -Infinity;
 }
-// world-space triangles of the map -> collider
-{
+// ---------- zone core: collider build and map swap ----------
+const zoneCol={},zoneSolids=[]; // zoneCol: saved collider per zone (instant switch back); zoneSolids: extra solids that belong to one zone
+function collectMeshes(root){
+  mapCollisionMeshes.length=0;
+  root.traverse(o=>{if(o.isMesh&&o.geometry&&o.geometry.attributes&&o.geometry.attributes.position)mapCollisionMeshes.push(o)});
+}
+function buildMapCollision(root){ // clears mapCollisionMeshes, rebuilds world-space triangles, MapCol.setTriangles
+  root.updateMatrixWorld(true);
+  collectMeshes(root);
   const arr=[],a=V(),b=V(),c=V(),e1=V(),e2=V();
   mapCollisionMeshes.forEach(o=>{
     for(let p=o;p;p=p.parent)if(p.visible===false)return;
@@ -287,6 +308,41 @@ function hgt(x,z,topY=10000){
   MapCol.setTriangles(new Float32Array(arr));
   console.log('map collider ready:',MapCol.count(),'triangles');
 }
+function swapRoot(id,from){ // the ONLY place maps enter or leave the scene: every other map is removed first
+  if(from)zoneCol[from]=MapCol.save();
+  for(const k in zoneRoots)if(k!==id&&zoneRoots[k].parent)zoneRoots[k].parent.remove(zoneRoots[k]);
+  const root=zoneRoots[id];if(root.parent!==scene)scene.add(root);
+  root.updateMatrixWorld(true);
+  if(zoneCol[id]){collectMeshes(root);MapCol.load(zoneCol[id])}
+  else{buildMapCollision(root);zoneSolids.forEach(s=>{if(s.zone===id)MapCol.addTriangles(s.arr)})}
+  zoneSolids.forEach(s=>{if(s.obj)s.obj.visible=(s.zone===id)});
+}
+function addZoneSolids(zone,arr,obj){zoneSolids.push({zone,arr,obj});if(zone===currentZone)MapCol.addTriangles(arr);if(obj)obj.visible=(zone===currentZone)}
+function applyZone(id){ // synchronous: map + collider + mirror change in one go (root must already be loaded)
+  if(id===currentZone||!zoneRoots[id])return;
+  const from=currentZone;currentZone=id;
+  swapRoot(id,from);
+  if(id==='mall')ensureMallMirror(zoneRoots.mall);
+  showZoneMirror(id);
+}
+const zoneFor=x=>currentZone==='forest'?(x<ZONE_TRIGGER.toMallX?'mall':'forest'):(x>ZONE_TRIGGER.toForestX?'forest':'mall');
+async function switchZone(id,teleport){
+  if(zoneSwitching)return; // the lock: never two switches or loads at once
+  if(!teleport&&(id===currentZone||performance.now()<zoneRetryAt))return;
+  zoneSwitching=true;
+  try{
+    await loadZoneRoot(id); // instant once cached
+    if(teleport||zoneFor(P.pos.x)===id){applyZone(id);if(teleport)placeInZone()} // re-check: the player may have turned back while it loaded
+  }catch(e){console.warn('zone switch failed:',id,e);zoneRetryAt=performance.now()+5000}
+  finally{zoneSwitching=false}
+}
+function placeInZone(){ // respawn at the current zone's spawn point (PC and VR)
+  reset();
+  if(renderer.xr.isPresenting){rig.position.set(P.pos.x,hgt(P.pos.x,P.pos.z,ZONES[currentZone].spawn.rayTop||60)+0.5*SIZE,P.pos.z);P.vel.set(0,0,0);P.hist=[]}
+}
+const teleportToZone=id=>switchZone(id,true);window.teleportToZone=teleportToZone; // console: teleportToZone('mall')
+function zoneTick(){if(zoneSwitching)return;const want=zoneFor(P.pos.x);if(want!==currentZone)switchZone(want)}
+swapRoot('forest',null); // initial map
 function groundBelow(x,z,referenceY){
   const y=hgt(x,z,referenceY+0.08);
   return Number.isFinite(y) ? y : -100000;
@@ -294,14 +350,35 @@ function groundBelow(x,z,referenceY){
 
 // ---------- mirror (inside the hollow stump, on the back wall opposite the doorway, facing the room) ----------
 let selfMirror=null;
+const zoneMirrors={}; // id -> {mir,frame}; only the active zone's pair is in the scene
 {
   const mx=-1.743,mz=-24.466,ry=-0.1745; // ry turns the mirror to face the middle of the stump; frame back sits ~3 cm off the wall at its closest point
   const base=hgt(mx,mz,3); // stump floor (start the ray inside the stump so the roof/rim doesn't count as ground)
   const mir=new Reflector(new THREE.PlaneGeometry(3,2.2),{clipBias:0.003,textureWidth:1024,textureHeight:768,color:0xdddddd});
-  mir.position.set(mx,base+1.4,mz);mir.rotation.y=ry;scene.add(mir);selfMirror=mir;
+  mir.position.set(mx,base+1.4,mz);mir.rotation.y=ry;
   const fr=new THREE.Mesh(new THREE.BoxGeometry(3.3,2.9,0.12),new THREE.MeshStandardMaterial({color:0x5a3a1e,roughness:0.8}));
-  fr.position.set(mx-Math.sin(ry)*0.07,base+1.15,mz-Math.cos(ry)*0.07);fr.rotation.y=ry;scene.add(fr);
+  fr.position.set(mx-Math.sin(ry)*0.07,base+1.15,mz-Math.cos(ry)*0.07);fr.rotation.y=ry;
+  zoneMirrors.forest={mir,frame:fr};
 }
+function showZoneMirror(id){
+  for(const k in zoneMirrors)if(k!==id){scene.remove(zoneMirrors[k].mir);scene.remove(zoneMirrors[k].frame)}
+  selfMirror=null;const m=zoneMirrors[id];
+  if(m){scene.add(m.mir);scene.add(m.frame);selfMirror=m.mir}
+}
+function ensureMallMirror(root){ // built on first entry, anchored to the Mirror_mall empty
+  if(zoneMirrors.mall)return;
+  const S=MALL_MIRROR.scale,W=3*S,H=2.2*S,p=V(),q=new THREE.Quaternion(),sc=V();
+  const em=root.getObjectByName('Mirror_mall');
+  if(em){root.updateMatrixWorld(true);em.matrixWorld.decompose(p,q,sc)}
+  else{p.set(-86.13,1.01,35.37);q.set(0,-0.38,0,0.92).normalize()} // fallback = values from the glb
+  const fx=V(1,0,0).applyQuaternion(q),ry=Math.atan2(fx.x,fx.z)+MALL_MIRROR.facingOffset; // faces along the empty's local +X
+  const mir=new Reflector(new THREE.PlaneGeometry(W,H),{clipBias:0.003,textureWidth:MALL_MIRROR.tex[0],textureHeight:MALL_MIRROR.tex[1],color:0xdddddd});
+  mir.position.set(p.x,p.y+H/2,p.z);mir.rotation.y=ry; // empty = bottom-centre of the mirror
+  const fr=new THREE.Mesh(new THREE.BoxGeometry(3.3*S,2.9*S,0.12*S),new THREE.MeshStandardMaterial({color:0x5a3a1e,roughness:0.8}));
+  fr.position.set(p.x-Math.sin(ry)*0.07*S,p.y+H/2-0.25*S,p.z-Math.cos(ry)*0.07*S);fr.rotation.y=ry;
+  patchMirror(mir);zoneMirrors.mall={mir,frame:fr};
+}
+showZoneMirror('forest');
 // ---------- gorilla rig (arm bones aimed at a target direction) ----------
 function makeGorilla(src=playerGltf,quiet=false){
   const group=new THREE.Group(),model=clone(src.scene);group.add(model);scene.add(group);
@@ -468,9 +545,9 @@ function mkSelf(){
 }
 const P={g:mkSelf(),pos:V(),vel:V(),yaw:0,pitch:0,a:[0,0],b:[.15,.15],prev:[V(),V()],touch:[false,false],ht:[false,false],htT:[0,0],hist:[],third:false,was:false,gait:0,proc:[false,false]};
 const JUMP_V=5.2; // jump launch speed (about 1.4 m high)
-function reset(){P.pos.set(0,0,0);
+function reset(){const sp=ZONES[currentZone].spawn;P.pos.set(sp.x,0,sp.z);
   // start a little above the ground and let gravity settle you (the ray starts near the spawn so roofs/branches overhead don't count as floor)
-  let g=hgt(0,0,60);if(!Number.isFinite(g))g=hgt(0,0);if(!Number.isFinite(g))g=0;
+  let g=hgt(sp.x,sp.z,sp.rayTop||60);if(!Number.isFinite(g))g=hgt(sp.x,sp.z);if(!Number.isFinite(g))g=0;
   P.pos.y=g+(R-BODY_LIFT+0.5)*SIZE;P.vel.set(0,0,0);P.hist=[];P.spawnFrames=180;P.jumpBuf=0;P.coy=0;P.jumpT=0;P.gnd=false;
   for(let k=0;k<2;k++)armOffset(P.g,k,P.a[k],P.b[k],P.prev[k])}
 reset();
@@ -728,7 +805,7 @@ function mkTag(txt,g){
 const _tvC=V(),_tvW=V();
 function updateTagVis(){ // runs every frame: a remote name is visible unless the map blocks the line from your eye to their chest
   cam.getWorldPosition(_tvC);
-  remotes.forEach(r=>{if(!r.tag)return;r.tag.getWorldPosition(_tvW);
+  remotes.forEach(r=>{const here=(r.zone||'forest')===currentZone;if(r.g.group.visible!==here)r.g.group.visible=here;if(!r.tag)return;if(!here){r.tag.visible=false;return}r.tag.getWorldPosition(_tvW);
     const dx=_tvC.x-_tvW.x,dy=_tvC.y-_tvW.y,dz=_tvC.z-_tvW.z,l=Math.hypot(dx,dy,dz)||1,k=0.12/l; // stop 12 cm short of the chest so the body's own surface never counts
     r.tag.visible=!MapCol.blocked(_tvC.x,_tvC.y,_tvC.z,_tvW.x+dx*k,_tvW.y+dy*k,_tvW.z+dz*k)})
 }
@@ -804,7 +881,7 @@ function onData(id0,d){
     const r=addRemote(id),ry=finiteN(d.r,0);
     if(!r.tp){r.pos.set(d.p[0],d.p[1],d.p[2]);r.ry=ry;r.h[0].set(d.h[0],d.h[1],d.h[2]);r.h[1].set(d.h[3],d.h[4],d.h[5])}
     const sc=finiteN(d.s,1);
-    r.tp={p:d.p.slice(0,3),h:d.h.slice(0,6),r:ry,s:(sc>0.1&&sc<10)?sc:1,hp:finiteN(d.hp,0),hr:Math.max(-0.8,Math.min(0.8,finiteN(d.hr,0)))}}
+    r.zone=(typeof d.z==='string'&&ZONES[d.z])?d.z:'forest';r.tp={p:d.p.slice(0,3),h:d.h.slice(0,6),r:ry,s:(sc>0.1&&sc<10)?sc:1,hp:finiteN(d.hp,0),hr:Math.max(-0.8,Math.min(0.8,finiteN(d.hr,0)))}}
   else if(d.t==='peers'&&net){
     if(!fromHost||!Array.isArray(d.ids))return;
     if(Number.isFinite(d.seq)&&net.seq===9999){net.seq=d.seq;netSend({t:'q',seq:d.seq})}
@@ -907,7 +984,7 @@ function netTick(dt){
   remotes.forEach((r,id)=>{if(now-r.last>15000){net.conns.forEach((c,k)=>{if(key_(k)===id){try{c.close()}catch(e){}net.conns.delete(k);if(isHostKey(k)&&!net.host)claimHost()}});dropRemote(id)}});
   netT-=dt;if(netT>0||!net.conns.size)return;netT=1/15;
   const g=P.g.group,a=P.g.rig.wrist[0].getWorldPosition(V()),b=P.g.rig.wrist[1].getWorldPosition(V());
-  netSend({t:'s',p:fl([g.position.x,g.position.y,g.position.z]),r:Math.round(g.rotation.y*100)/100,h:fl([a.x,a.y,a.z,b.x,b.y,b.z]),s:SIZE,hp:Math.round(netHeadPitch*100)/100,hr:Math.round(netHeadRoll*100)/100});
+  netSend({t:'s',z:currentZone,p:fl([g.position.x,g.position.y,g.position.z]),r:Math.round(g.rotation.y*100)/100,h:fl([a.x,a.y,a.z,b.x,b.y,b.z]),s:SIZE,hp:Math.round(netHeadPitch*100)/100,hr:Math.round(netHeadRoll*100)/100});
 }
 // ---------- names and codes tab: enter a private code to play in your own lobby ----------
 const cleanCode=c=>String(c||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,16);
@@ -1552,8 +1629,9 @@ function stepPlayer(dt){
   {const cr=bodyResponse(P.vel,_contacts);P.gnd=cr.ground&&P.jumpT<=0;
     if(cr.ground&&!touching){if(cr.impact>4)landSfx(cr.impact);const f=Math.max(0,1-5*dt);P.vel.x*=f;P.vel.z*=f;
       if(cr.gy>0.7&&P.vel.length()<1.5&&P.jumpT<=0)P.vel.set(0,0,0)}} // come to rest on ground instead of creeping down slopes
-  if(Math.abs(P.pos.x)>68){P.pos.x=Math.sign(P.pos.x)*68;P.vel.x=0}
-  if(Math.abs(P.pos.z)>68){P.pos.z=Math.sign(P.pos.z)*68;P.vel.z=0}
+  {const B=ZONES[currentZone].bounds;
+    if(P.pos.x<B.minX){P.pos.x=B.minX;P.vel.x=0}else if(P.pos.x>B.maxX){P.pos.x=B.maxX;P.vel.x=0}
+    if(P.pos.z<B.minZ){P.pos.z=B.minZ;P.vel.z=0}else if(P.pos.z>B.maxZ){P.pos.z=B.maxZ;P.vel.z=0}}
   P.g.group.position.copy(P.pos);P.g.group.updateMatrixWorld(true);
   // Desktop head tracking: mirror PC camera pitch in first person only. Third person keeps the head neutral.
   // netHeadPitch is sent with the player state so every other player sees the same head movement.
@@ -1647,8 +1725,9 @@ function stepVR(dt){
     if(cr.ground&&!touching){if(cr.impact>4)landSfx(cr.impact);const f=Math.max(0,1-5*dt);P.vel.x*=f;P.vel.z*=f;
       if(cr.gy>0.7&&P.vel.length()<1.5)P.vel.set(0,0,0)}}
   const pn=pb.clone().add(mv);
-  if(Math.abs(pn.x)>68){mv.x+=Math.sign(pn.x)*68-pn.x;P.vel.x=0}
-  if(Math.abs(pn.z)>68){mv.z+=Math.sign(pn.z)*68-pn.z;P.vel.z=0}
+  {const B=ZONES[currentZone].bounds;
+    if(pn.x<B.minX){mv.x+=B.minX-pn.x;P.vel.x=0}else if(pn.x>B.maxX){mv.x+=B.maxX-pn.x;P.vel.x=0}
+    if(pn.z<B.minZ){mv.z+=B.minZ-pn.z;P.vel.z=0}else if(pn.z>B.maxZ){mv.z+=B.maxZ-pn.z;P.vel.z=0}}
   rig.position.add(mv);P.pos.copy(pb).add(mv);
   const gg=P.g.group;
   // Keep the body upright and facing the headset's yaw; apply looking up/down only to the head bone.
@@ -1772,7 +1851,7 @@ function mocapExport(){
       if(e.times.length<2)return;
       mocapActor(exScene,tracks,e.g,'Player_'+String(e.name||'Monke').replace(/[^\w-]/g,'_'),e.times.map(t=>Math.max(0,t-t0)),e.data,total,true,true);others++;
     });
-    if(useMap){const m=mapGltf.scene.clone(true);m.name='Map';exScene.add(m)} // same world transform as the live map, so the take lines up with it
+    if(useMap){const m=zoneRoots[currentZone].clone(true);m.name='Map';exScene.add(m)} // same world transform as the live map, so the take lines up with it
     const clip=new THREE.AnimationClip('Mocap',-1,tracks);
     new GLTFExporter().parse(exScene,res=>{
       const stamp=Date.now()+(useMap?'-map':'')+(others?'-players':'');
@@ -2150,7 +2229,7 @@ LB.tx=new THREE.CanvasTexture(LB.cv);LB.tx.colorSpace=THREE.SRGBColorSpace;
     g.children.forEach(o=>{if(o===face||!o.geometry||!o.geometry.index)return;const pos=o.geometry.attributes.position,idx=o.geometry.index;
       for(let i=0;i+2<idx.count;i+=3){a.fromBufferAttribute(pos,idx.getX(i)).applyMatrix4(o.matrixWorld);b.fromBufferAttribute(pos,idx.getX(i+1)).applyMatrix4(o.matrixWorld);c.fromBufferAttribute(pos,idx.getX(i+2)).applyMatrix4(o.matrixWorld);
         arr.push(a.x,a.y,a.z,b.x,b.y,b.z,c.x,c.y,c.z)}});
-    MapCol.addTriangles(new Float32Array(arr));
+    addZoneSolids('forest',new Float32Array(arr),g);
   }
 }
 const lbIt=id=>game.mode==='tag'&&game.phase!=='wait'&&(game.tagged.has(id)||game.eliminated.has(id));
@@ -2601,9 +2680,9 @@ function setSelfHead(hide){
   const seen=new Set();
   P.g.group.traverse(o=>{if(o.isSkinnedMesh&&o.skeleton&&!seen.has(o.skeleton)){seen.add(o.skeleton);o.skeleton.update()}});
 }
-if(selfMirror){ // the mirror draws its own pass inside renderer.render: show the head for that pass, then hide it again
-  const origMirror=selfMirror.onBeforeRender;
-  selfMirror.onBeforeRender=function(...a){
+function patchMirror(mir){ // the mirror draws its own pass inside renderer.render: show the head for that pass, then hide it again
+  const origMirror=mir.onBeforeRender;
+  mir.onBeforeRender=function(...a){
     const was=selfHeadHidden;
     if(was)setSelfHead(false);
     setTagFlip(true);
@@ -2612,6 +2691,7 @@ if(selfMirror){ // the mirror draws its own pass inside renderer.render: show th
     if(was)setSelfHead(true);
   };
 }
+Object.values(zoneMirrors).forEach(z=>patchMirror(z.mir));
 
 // on-screen error report (so a broken frame is visible instead of silently freezing part of the game)
 const errBox=document.createElement('div');errBox.style.cssText='position:fixed;left:8px;bottom:8px;max-width:70vw;z-index:99999;background:#400c;color:#ffb0b0;font:12px monospace;padding:6px 10px;border-radius:6px;white-space:pre-wrap;display:none;pointer-events:auto';
@@ -2622,7 +2702,7 @@ const clock=new THREE.Clock();let t=0;
 renderer.setAnimationLoop(()=>{
   blinkTick();const dt=Math.max(1e-4,Math.min(clock.getDelta(),1/30));t+=dt; // never 0 (the first frame) so nothing divides by zero
   try{if(renderer.xr.isPresenting)stepVR(dt);else stepPlayer(dt)}catch(e){reportErr('movement',e)}
-  try{if(P.g.spin)P.g.spin.rotation.y+=dt*25;
+  try{zoneTick();if(P.g.spin)P.g.spin.rotation.y+=dt*25;
   furTick(t);stepRemotes(dt);mocapTick();netTick(dt);gameTick(dt);voiceTick();vrMenuTick(dt);camTick(dt);kbTick(dt);lbTick(dt)}catch(e){reportErr('update',e)}
   const f=V(-Math.sin(P.yaw),0,-Math.cos(P.yaw));
   if(renderer.xr.isPresenting){}
