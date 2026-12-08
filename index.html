@@ -91,7 +91,7 @@ addEventListener('resize',()=>{renderer.setSize(innerWidth,innerHeight);cam.aspe
 // ---------- load assets ----------
 // ---------- zones: exactly one map is active at a time ----------
 const ZONES={
-  forest:{url:'Empty_Rolling_Plain_1.glb',spawn:{x:0,z:0,rayTop:60},bounds:{minX:-68,maxX:68,minZ:-68,maxZ:68}}, // rename the forest file HERE only
+  forest:{url:'Empty_Rolling_Plain.glb',spawn:{x:0,z:0,rayTop:60},bounds:{minX:-68,maxX:68,minZ:-68,maxZ:68}}, // rename the forest file HERE only
   mall:  {url:'mapMALL.glb',spawn:{x:-82,z:39.5,rayTop:60},bounds:{minX:-100,maxX:-30,minZ:-12,maxZ:50}} // bounds/spawn: from the mall mesh (x -99..-46, z -9..48); tweak freely
   // a url ending in .fbx also works (FBXLoader, scaled 0.01 because FBX is cm); add  scale:  to override
 };
